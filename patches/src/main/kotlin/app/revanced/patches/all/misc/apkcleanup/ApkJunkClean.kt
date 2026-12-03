@@ -100,10 +100,20 @@ private val EXCLUDED_ROOT_CALLS = listOf(
     "feature-delivery-base.properties",
 )
 
+/** Apps that crash without the files of EXCLUDED_ROOT_CALLS (they are kept for these apps in every mode). Meta apps are kept as well, see isMetaPackage(). */
 private val PACKAGE_NAME = listOf(
-    // com.facebook.katana was added: Messenger (same code base) crashes without these files, and they are only ~3 KB in total.
     "com.viber.voip", "com.facebook.orca", "com.whatsapp", "com.zing.zalo", "com.facebook.katana"
 )
+
+/**
+ * Meta apps: com.facebook.katana (Facebook), com.facebook.orca (Messenger), com.facebook.lite, com.facebook.mlite, com.facebook.pages.app,
+ * com.instagram.android, com.instagram.barcelona (Threads), com.whatsapp, com.whatsapp.w4b, com.meta.*, com.oculus.* ...
+ * Only these apps get the careful mode (see the comment below). Every other app is cleaned in the normal mode.
+ */
+private fun isMetaPackage(pkg: String): Boolean =
+    pkg == "com.facebook" || pkg == "com.whatsapp" ||
+        pkg.startsWith("com.facebook.") || pkg.startsWith("com.instagram.") || pkg.startsWith("com.whatsapp.") ||
+        pkg.startsWith("com.meta.") || pkg.startsWith("com.oculus.")
 
 private val EXACT_ROOT_JUNK = listOf(
     // === NHÓM GOOGLE PLAY SERVICES ===
@@ -219,14 +229,20 @@ private val EXACT_ROOT_JUNK = listOf(
 )
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Safety design (see README-PATCH.md):
-//  * SAFE rules (always): licenses/notices, .proto, tracker lists, version marker files (*.properties, *.version) of ad/analytics/
-//    Play Services libraries, org/jacoco/, META-INF/maven and META-INF/proguard.
-//  * Files in EXCLUDED_ROOT_CALLS (known to crash some apps) are kept; they are removed only with the option "Aggressive",
-//    and never for the apps in PACKAGE_NAME.
-//  * AGGRESSIVE rules (option "Aggressive"): the files above plus kotlin/, org/joda/, com/clevertap/, services/,
-//    assets/audience_network* and every other META-INF entry. Some apps read these at runtime and crash without them.
-//  * Never touched by the junk rules: res/, assets/, lib/ and every file the resource table (resources.arsc) points to.
+// Two modes, chosen by the package name in the manifest (see README-PATCH.md):
+//  * NORMAL mode - every app that is not from Meta: everything on the junk list is removed, like the original patch did
+//    (licenses/notices, .proto, tracker lists, version marker files, org/jacoco/, META-INF/maven and proguard, kotlin/, org/joda/,
+//    com/clevertap/, services/, assets/audience_network*, every other META-INF entry, and the files of EXCLUDED_ROOT_CALLS except for the apps of
+//    PACKAGE_NAME). Kept in this mode: res/, assets/, lib/, the signature / crash-prevention files of PROTECTED_PATTERNS, the "Protect paths"
+//    of the user and the files resources.arsc points to (when it cannot be read: r/ instead, and no warning). resources.arsc is only READ,
+//    never changed.
+//  * CAREFUL mode - Meta apps (isMetaPackage) and an app whose package cannot be read:
+//    - SAFE rules (always): licenses/notices, .proto, tracker lists, version marker files (*.properties, *.version) of ad/analytics/
+//      Play Services libraries, org/jacoco/, META-INF/maven and META-INF/proguard. The files of EXCLUDED_ROOT_CALLS are kept.
+//    - AGGRESSIVE rules (option "Aggressive"): also kotlin/, org/joda/, com/clevertap/, services/, assets/audience_network* and every other
+//      META-INF entry.
+//    - Never touched by the junk rules: res/, assets/, lib/ and every file the resource table (resources.arsc) points to; when resources.arsc
+//      cannot be read, every file of a sub-folder (except META-INF/) is kept.
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** Library files that made some apps crash when missing: kept unless "Aggressive" is on (and always kept for PACKAGE_NAME apps). */
@@ -403,9 +419,9 @@ val apkCleanupPatch = rawResourcePatch(
     val aggressive by booleanOption(
         default = false,
         name = "Aggressive",
-        description = "Also remove the library files known to crash some apps (play-services-auth/base/tasks, firebase-common/messaging, " +
-            "core-common, ...), kotlin/, org/joda/, com/clevertap/, services/, assets/audience_network* and every other META-INF entry. " +
-            "Some apps read these at runtime and crash or misbehave without them.",
+        description = "Only for Meta apps (com.facebook.*, com.instagram.*, com.whatsapp*, com.meta.*, com.oculus.*): also remove kotlin/, " +
+            "org/joda/, com/clevertap/, services/, assets/audience_network* and every other META-INF entry (the library files known to crash " +
+            "these apps are always kept). Every other app is always cleaned in the normal mode: the whole junk list, no resources.arsc shield.",
     )
 
     val dropBaseline by booleanOption(
@@ -425,7 +441,6 @@ val apkCleanupPatch = rawResourcePatch(
         val logger = Logger.getLogger(this::class.java.name)
         val manifestFile = get("AndroidManifest.xml")
         val apkRoot = manifestFile.parentFile ?: File(".")
-        val isAggressive = aggressive == true
 
         val detectedPackage = try {
             readPackageName(manifestFile)
@@ -433,18 +448,30 @@ val apkCleanupPatch = rawResourcePatch(
             logger.warning("APK Cleanup: failed to read the package name from the manifest - ${e.message}")
             null
         }
-        val isExcludedApp = detectedPackage != null && detectedPackage in PACKAGE_NAME
+        // Meta apps and an unreadable package name: careful mode. Everything else: normal mode.
+        val careful = detectedPackage == null || isMetaPackage(detectedPackage)
+        val isExcludedApp = detectedPackage != null && (detectedPackage in PACKAGE_NAME || isMetaPackage(detectedPackage))
+        // In the normal mode the whole junk list is on, whatever the option "Aggressive" says (it is an option for Meta apps).
+        val isAggressive = if (careful) aggressive == true else true
 
         val referenced = readReferencedPaths(File(apkRoot, "resources.arsc"))
-        if (referenced == null) {
-            logger.warning("APK Cleanup: could not read resources.arsc - files inside sub-folders are protected from the junk rules")
+        if (referenced == null && careful) {
+            logger.warning(
+                "APK Cleanup (careful mode, ${if (detectedPackage == null) "package unknown" else "Meta app"}): resources.arsc is not in the working " +
+                    "folder or cannot be read, so every file inside a sub-folder is kept for safety (it is not changed either way).",
+            )
         }
 
         val userProtect = (protectPaths ?: emptyList()).map { it.trim() }.filter { it.isNotEmpty() }.map { globToRegex(it) }
 
+        val modeName = when {
+            !careful -> "normal (not a Meta app: whole junk list)"
+            aggressive == true -> "careful + aggressive (Meta app)"
+            else -> "careful + safe (Meta app)"
+        }
         logger.info(
-            "APK Cleanup: package=$detectedPackage excludedApp=$isExcludedApp mode=${if (isAggressive) "aggressive" else "safe"} " +
-                "referencedPaths=${referenced?.size ?: "unknown"}",
+            "APK Cleanup: package=$detectedPackage mode=$modeName keepSensitiveFiles=$isExcludedApp" +
+                (if (referenced != null) " resourcePaths=${referenced.size}" else ""),
         )
 
         fun isProtected(relativePath: String) =
@@ -455,7 +482,10 @@ val apkCleanupPatch = rawResourcePatch(
             if (relativePath.startsWith("res/") || relativePath.startsWith("assets/") || relativePath.startsWith("lib/")) return true
             if (referenced != null) return relativePath in referenced
 
-            return relativePath.contains('/') && !relativePath.startsWith("META-INF/")
+            // resources.arsc cannot be read: a Meta app keeps every file of a sub-folder; any other app follows the junk list as usual,
+            // except r/ (the folder AndResGuard-style tools move res/ into), which is kept because nothing says which of its files are resources.
+            if (careful) return relativePath.contains('/') && !relativePath.startsWith("META-INF/")
+            return relativePath.startsWith("r/")
         }
 
         fun junkReason(relativePath: String): String? {
